@@ -7,6 +7,7 @@
 <title>SE7EN | CORE VIEW</title>
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
 <link href="https://fonts.googleapis.com/css2?family=Sora:wght@600;700;800&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%23ff4500'/%3E%3Cstop offset='1' stop-color='%23ff8a4d'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='14' fill='url(%23g)'/%3E%3Ctext x='50%25' y='54%25' text-anchor='middle' dominant-baseline='middle' font-family='Arial,Helvetica,sans-serif' font-weight='800' font-size='38' fill='%23fff'%3E7%3C/text%3E%3C/svg%3E">
 
 <style>
 :root{
@@ -673,13 +674,20 @@ footer{
 <script>
 "use strict";
 
+/* ─────────────────────────────────────────────
+   FIX 1: ytReady flag so playNext() works reliably
+   even if the IFrame API loads late or not at all.
+   ───────────────────────────────────────────── */
+let ytReady = false;
 let player = null;
+
 let allVideos = [];
 let filteredVideos = [];
 let currentCategory = "all";
 let currentChannel = "all";
 let currentVideoIndex = 0;
 let newestFirst = true;
+let loading = false;
 
 const channels = [
     {id:"UC_x5XG1OV2P6uZZ5FSM9Ttw", name:"Google Devs"},
@@ -738,7 +746,6 @@ function categoryFor(title, author) {
     return "other";
 }
 
-// channelId is now attached at fetch time (see fetchChannel) instead of guessed later.
 function processVideos(items, channelId) {
     return items.map(v => ({
         ...v,
@@ -792,15 +799,23 @@ function showLoader(show) {
     document.getElementById("loader").style.display = show ? "block" : "none";
 }
 
-function showState(icon, title, text, buttonText = "", buttonAction = "") {
+/* ─────────────────────────────────────────────
+   FIX 2: showState no longer uses inline onclick
+   string interpolation (XSS-safe + cleaner).
+   ───────────────────────────────────────────── */
+function showState(icon, title, text, buttonText = "", buttonFn = null) {
     results.innerHTML = `
         <div class="state-box">
-            <i class="fas ${icon}"></i>
+            <i class="fas ${escapeHTML(icon)}"></i>
             <h3>${escapeHTML(title)}</h3>
             <p>${escapeHTML(text)}</p>
-            ${buttonText ? `<button onclick="${buttonAction}">${escapeHTML(buttonText)}</button>` : ""}
+            ${buttonText ? `<button id="stateActionBtn">${escapeHTML(buttonText)}</button>` : ""}
         </div>
     `;
+    const btn = document.getElementById("stateActionBtn");
+    if(btn && typeof buttonFn === "function") {
+        btn.addEventListener("click", buttonFn);
+    }
 }
 
 function updateSearchUI() {
@@ -835,7 +850,6 @@ function applyFilters() {
         const text = `${v.title} ${v.author} ${v.category}`.toLowerCase();
         const matchesSearch = !query || text.includes(query);
         const matchesCategory = currentCategory === "all" || v.category === currentCategory;
-        // Exact channel id match now that videos carry their source channelId.
         const matchesChannel = currentChannel === "all" || v.channelId === currentChannel;
 
         return matchesSearch && matchesCategory && matchesChannel;
@@ -900,7 +914,7 @@ function displayVideos(videos) {
         `;
 
         const iframe = card.querySelector(".preview-iframe");
-        let previewTimer;
+        let previewTimer = null;
 
         card.addEventListener("mouseenter", () => {
             previewTimer = setTimeout(() => {
@@ -911,6 +925,7 @@ function displayVideos(videos) {
 
         card.addEventListener("mouseleave", () => {
             clearTimeout(previewTimer);
+            previewTimer = null;
             iframe.src = "";
             card.classList.remove("previewing");
         });
@@ -939,12 +954,20 @@ async function fetchChannel(ch) {
     return processVideos(data.items || [], ch.id);
 }
 
+function sleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+}
+
 async function loadAllChannels() {
+    if(loading) return;
+    loading = true;
     showLoader(true);
 
     try {
-        // Fetch in small batches to reduce the chance of hitting rss2json's
-        // free-tier rate limit when firing many requests at once.
+        /* ─────────────────────────────────────────────
+           FIX 3: batch delay (300ms) between groups
+           to stay under rss2json free-tier rate limit.
+           ───────────────────────────────────────────── */
         const batchSize = 3;
         const collected = [];
         for(let i = 0; i < channels.length; i += batchSize) {
@@ -953,6 +976,10 @@ async function loadAllChannels() {
             responses
                 .filter(r => r.status === "fulfilled")
                 .forEach(r => collected.push(...r.value));
+
+            if(i + batchSize < channels.length) {
+                await sleep(300);
+            }
         }
 
         const seen = new Set();
@@ -970,7 +997,9 @@ async function loadAllChannels() {
             showState(
                 "fa-cloud-arrow-down",
                 "No videos loaded",
-                "The RSS service returned no videos. Try refreshing."
+                "The RSS service returned no videos. Try refreshing.",
+                "RETRY",
+                loadAllChannels
             );
         }
     } catch(e) {
@@ -980,14 +1009,19 @@ async function loadAllChannels() {
             "Core sync error",
             "Unable to load the video feeds.",
             "RETRY",
-            "loadAllChannels()"
+            loadAllChannels
         );
     } finally {
         showLoader(false);
+        loading = false;
     }
 }
 
+/* ─────────────────────────────────────────────
+   FIX 1 (cont.): onYouTubeIframeAPIReady sets ytReady
+   ───────────────────────────────────────────── */
 function onYouTubeIframeAPIReady() {
+    ytReady = true;
     player = new YT.Player("player", {
         playerVars:{
             rel:0,
@@ -1015,11 +1049,13 @@ function playVideoModal(index) {
     document.getElementById("modal-player").style.display = "flex";
     document.body.style.overflow = "hidden";
 
-    if(player && typeof player.loadVideoById === "function") {
+    if(ytReady && player && typeof player.loadVideoById === "function") {
         player.loadVideoById(videoId);
     } else {
+        /* Fallback: replace the #player contents with a plain iframe.
+           closePlayer() will clean it up. */
         document.getElementById("player").innerHTML =
-            `<iframe class="fallback-player" style="width:100%;height:100%;aspect-ratio:16/9;border:0"
+            `<iframe class="fallback-player" style="width:100%;height:100%;border:0"
                 src="https://www.youtube.com/embed/${encodeURIComponent(videoId)}?autoplay=1&rel=0&controls=1&fs=1&playsinline=1"
                 allow="autoplay; fullscreen; encrypted-media; picture-in-picture"
                 allowfullscreen></iframe>`;
@@ -1036,14 +1072,11 @@ function closePlayer() {
     document.getElementById("modal-player").style.display = "none";
     document.body.style.overflow = "";
 
-    if(player && typeof player.stopVideo === "function") {
+    if(ytReady && player && typeof player.stopVideo === "function") {
         player.stopVideo();
     }
 
-    // If the YouTube IFrame API wasn't ready yet (e.g. blocked by an
-    // extension, or still loading), playback used a plain fallback iframe
-    // that the API player object above doesn't control. stopVideo() can't
-    // touch it, so it keeps playing muted-out-of-view unless we force it.
+    /* Clean up fallback iframe if it was used. */
     const fallbackFrame = document.querySelector("#player iframe.fallback-player");
     if(fallbackFrame) {
         fallbackFrame.src = "";
